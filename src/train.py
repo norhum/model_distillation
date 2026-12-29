@@ -50,6 +50,14 @@ def prepare_openbookqa_data(tokenizer, max_length=128):
     val_dataset = OpenBookQADataset(dataset['validation'], tokenizer, max_length)
     return train_dataset, val_dataset
 
+def last_token_logits(logits, mask):
+    positions = torch.arange(mask.size(1), device=mask.device).expand_as(mask)
+    last = positions.masked_fill(~mask.bool(), -1).amax(dim=1)
+    if (last < 0).any():
+        raise ValueError("Each choice must contain at least one token")
+    return logits[torch.arange(logits.size(0), device=logits.device), last]
+
+
 class DistillationTrainer:
     def __init__(
         self,
@@ -123,14 +131,17 @@ class DistillationTrainer:
         student_outputs = self.student_model(input_ids, attention_mask=attention_mask)
         student_logits = student_outputs["logits"]
 
-        teacher_probs = F.softmax(teacher_logits / self.temperature, dim=-1)
-        student_probs = F.softmax(student_logits / self.temperature, dim=-1)
+        # Average KL only over real tokens, independent of the amount of padding.
+        valid = attention_mask.bool()
+        choice_logits = last_token_logits(student_logits, attention_mask)
+        teacher_probs = F.softmax(teacher_logits.to(student_logits)[valid] / self.temperature, dim=-1)
+        student_log_probs = F.log_softmax(student_logits[valid] / self.temperature, dim=-1)
+        distillation_loss = F.kl_div(
+            student_log_probs, teacher_probs, reduction="batchmean"
+        ) * (self.temperature ** 2)
 
-        distillation_loss = F.kl_div(torch.log(student_probs), teacher_probs, reduction='batchmean') * (self.temperature ** 2)
-
-        reshaped_student_logits = student_logits[:, -1, :].view(-1, student_logits.size(-1))
-        reshaped_labels = labels.view(-1)
-        ce_loss = self.criterion(reshaped_student_logits, reshaped_labels)
+        # Each dataset encodes a choice as incorrect (0) or correct (1).
+        ce_loss = self.criterion(choice_logits[:, :2], labels.reshape(-1))
         loss = self.alpha * distillation_loss + (1 - self.alpha) * ce_loss
 
         loss.backward()
@@ -163,20 +174,24 @@ class DistillationTrainer:
 
     def evaluate(self, val_dataloader):
         self.student_model.eval()
-        total_eval_accuracy = 0
-
+        scores, targets = [], []
         with torch.no_grad():
             for batch in tqdm(val_dataloader, desc="Evaluating"):
                 input_ids, attention_mask, labels = self.prepare_batch(batch)
                 outputs = self.student_model(input_ids, attention_mask=attention_mask)
-                logits = outputs["logits"]
-                reshaped_logits = logits[:, -1, :]
-                reshaped_predictions = reshaped_logits.argmax(dim=-1).view(-1, 4)
-                labels = labels.view(-1,4)
-                correct_predictions = (reshaped_predictions == labels.argmax(dim=-1, keepdim=True)).sum().item()
-                total_eval_accuracy += correct_predictions / reshaped_predictions.size(0)
+                logits = last_token_logits(outputs["logits"], attention_mask)
+                scores.append((logits[:, 1] - logits[:, 0]).cpu())
+                targets.append(labels.reshape(-1).cpu())
 
-        avg_val_accuracy = total_eval_accuracy / len(val_dataloader)
+        # A batch boundary may fall between two choices of the same question.
+        if not scores or sum(t.numel() for t in targets) % 4:
+            raise ValueError("Expected complete groups of four validation choices")
+        choices = torch.cat(scores).reshape(-1, 4)
+        answers = torch.cat(targets).reshape(-1, 4)
+        if not torch.all(answers.sum(dim=1) == 1):
+            raise ValueError("Expected one correct choice per validation question")
+        correct = choices.argmax(dim=1) == answers.argmax(dim=1)
+        avg_val_accuracy = correct.float().mean().item()
         print(f"Validation Accuracy: {avg_val_accuracy:.4f}")
         return avg_val_accuracy
 

@@ -45,13 +45,12 @@ class CausalSelfAttention(nn.Module):
 
         # # attention (materializes the large (T, T) matric for all the queries and keys)
         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        allowed = self.bias[:, :, :T, :T].bool()
         if attention_mask is not None:
-            attention_mask = self.adapt_attention_mask(attention_mask)
-            att = att.masked_fill(attention_mask == 0, float('-inf')) 
-        else:
-            att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
-         
-        att = F.softmax(att, dim=-1)
+            allowed = allowed & self.adapt_attention_mask(attention_mask).bool()
+        # For a fully padded query, avoid a softmax over only negative infinities.
+        scores = att.masked_fill(~allowed, torch.finfo(att.dtype).min)
+        att = F.softmax(scores, dim=-1).masked_fill(~allowed, 0.0)
         y = att @ v # (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
 
         #using flash attention

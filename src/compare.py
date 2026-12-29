@@ -3,7 +3,7 @@ from transformers import GPT2Tokenizer
 from model import GPT
 from tqdm import tqdm
 
-def compare_models(original_model_name="gpt2", distilled_model_path="path/to/distilled/model"):
+def compare_models(original_model_name="gpt2", distilled_model_path="distilled_model/student_model.pth"):
     """
     Compare original GPT-2 with its distilled version
     """
@@ -16,7 +16,7 @@ def compare_models(original_model_name="gpt2", distilled_model_path="path/to/dis
     
     print("Loading distilled model...")
     distilled_model = GPT.from_pretrained(original_model_name)  # Initialize a fresh model with the correct config
-    distilled_model.load_state_dict(torch.load(distilled_model_path))  # Load weights
+    distilled_model.load_state_dict(torch.load(distilled_model_path, map_location="cpu", weights_only=True))  # Load weights
     distilled_model.eval()  # Set to evaluation mode if needed
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -91,14 +91,14 @@ if __name__ == "__main__":
     # Replace with your distilled model path
     results = compare_models(
         original_model_name="gpt2",
-        distilled_model_path="distilled_model\student_model.pth"
+        distilled_model_path="distilled_model/student_model.pth"
     )
 
     # hellaswag score
     import matplotlib.pyplot as plt
     import re  
 
-    with open(r"logs\hellaswag", "r") as f:
+    with open("logs/hellaswag", "r") as f:
         output = [line.strip() for line in f.readlines()]
 
     # Data extraction using regular expressions
